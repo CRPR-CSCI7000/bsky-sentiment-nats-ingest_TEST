@@ -6,7 +6,7 @@ class Settings:
     NATS_URL: str = os.getenv("NATS_URL", "nats://nats.nats.svc.cluster.local:4222")
     NATS_STREAM: str = os.getenv("NATS_STREAM", "bluesky-posts")
     NUM_STREAM_REPLICAS: int = int(os.getenv("NUM_STREAM_REPLICAS", 1))
-    NATS_SUBJECT: str = os.getenv("NATS_SUBJECT", "bluesky.posts")
+    NATS_SUBJECT: str = os.getenv("NATS_SUBJECT", "bluesky.firehose.posts")
     NATS_CONSUMER_NAME: str = os.getenv("NATS_CONSUMER_NAME", "firehose-ingest")
     NATS_KV_BUCKET: str = os.getenv("NATS_KV_BUCKET", "firehose-state")
 
