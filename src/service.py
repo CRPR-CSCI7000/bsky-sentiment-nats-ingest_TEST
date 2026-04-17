@@ -146,7 +146,7 @@ class Service:
                 payload: RawPost = {
                     "uri": post.get("uri"),
                     "cid": post.get("cid"),
-                    "author": post.get("author"),
+                    "author_did": post.get("author"),
                     "text": text,
                     "created_at": getattr(record, "created_at", None),
                 }
