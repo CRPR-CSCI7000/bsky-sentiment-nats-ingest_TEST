@@ -7,7 +7,7 @@ from .metrics import nats_connected
 def create_health_api() -> FastAPI:
     app = FastAPI()
 
-    @app.get("/health")
+    @app.get("/healthz")
     async def health():
         # Basic health check
         return {"status": "ok"}
