@@ -7,6 +7,6 @@ class RawPost(TypedDict):
     """Raw post data structure from Bluesky firehose."""
     uri: str
     cid: str
-    author: str  # DID of the author
+    author_did: str  # DID of the author
     text: str
     created_at: str  # ISO 8601 timestamp
