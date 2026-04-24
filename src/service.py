@@ -2,7 +2,7 @@ import asyncio
 import json
 import signal
 from collections import defaultdict
-from typing import Any, Dict
+from typing import Any
 import time
 
 import uvicorn
@@ -11,7 +11,18 @@ from .config import settings
 from .filters import PostFilter
 from .firehose import FirehoseRunner
 from .logging_setup import get_logger
-from .metrics import operations_total, messages_per_second, events_per_second, firehose_cursor, ops_queue_size
+from .metrics import (
+    events_per_second,
+    filter_pass_rate,
+    firehose_cursor,
+    messages_per_second,
+    operations_total,
+    ops_batches_total,
+    ops_queue_dropped_total,
+    ops_queue_size,
+    posts_accepted_total,
+    posts_filtered_total,
+)
 from .nats_client import NatsClient
 from .health import create_health_api
 from .types import RawPost
@@ -53,6 +64,9 @@ class Service:
             enable_text_filtering=settings.ENABLE_TEXT_FILTERING,
             min_len=settings.MIN_TEXT_LENGTH,
             max_len=settings.MAX_TEXT_LENGTH,
+            min_alpha_chars=settings.MIN_ALPHA_CHARS,
+            max_url_ratio=settings.MAX_URL_RATIO,
+            blocked_terms=settings.BLOCKED_TERMS,
         )
 
         # Web server
@@ -67,6 +81,10 @@ class Service:
         # Producer metrics
         self.last_matched_count = 0  # Matched posts that passed filters
         self.last_events_count = 0   # Total events processed
+        self.last_filtered_count = 0
+        self.last_created_posts = 0
+        self.last_queue_dropped_batches = 0
+
         # Track when we last published metrics so we compute rates only when logging
         self._last_stats_time = time.monotonic()
 
@@ -87,7 +105,8 @@ class Service:
                 self.ops_queue.put_nowait(operations)
             except asyncio.QueueFull:
                 # Backpressure: drop if overloaded (preserve original behavior)
-                pass
+                ops_queue_dropped_total.inc()
+                self.last_queue_dropped_batches += 1
 
         self.firehose = FirehoseRunner(settings.SERVICE_NAME, on_ops, initial_cursor=cursor)
         self.firehose.start()
@@ -117,7 +136,6 @@ class Service:
         This preserves the original processing, metrics updates and cursor-save
         behavior.
         """
-        processed = 0
         while not self.stop_event.is_set():
             try:
                 operations = await asyncio.wait_for(self.ops_queue.get(), timeout=0.5)
@@ -125,28 +143,36 @@ class Service:
                 continue
 
             # Extract total event count from firehose
-            events_batch = operations.pop('_event_count', 0)
+            events_batch = operations.pop("_event_count", 0)
             self.last_events_count += events_batch
+
             # Extract batch cursor if provided
-            batch_cursor = operations.pop('_cursor', None)
+            batch_cursor = operations.pop("_cursor", None)
 
             # Increment operations counter for visibility
             count_batch = 0
+            ops_batches_total.inc()
 
             created_posts = operations.get("app.bsky.feed.post", {}).get("created", [])
+            self.last_created_posts += len(created_posts)
+
             for post in created_posts:
                 record = post.get("record")
-
                 text = getattr(record, "text", None)
+                decision = self.post_filter.evaluate(text)
 
-                if not self.post_filter.allow(text):
+                if not decision.allowed:
+                    posts_filtered_total.labels(reason=decision.reason).inc()
+                    self.last_filtered_count += 1
                     continue
+
+                posts_accepted_total.inc()
 
                 # Build payload using RawPost type
                 payload: RawPost = {
                     "uri": post.get("uri"),
                     "cid": post.get("cid"),
-                    "author": post.get("author"),
+                    "author_did": post.get("author"),
                     "text": text,
                     "created_at": getattr(record, "created_at", None),
                 }
@@ -159,7 +185,6 @@ class Service:
                 count_batch += 1
 
             operations_total.inc(count_batch)
-            processed += count_batch
 
             # Save cursor periodically via NATS KV using latest commit seq propagated by FirehoseRunner
             self._last_save += 1
@@ -185,8 +210,12 @@ class Service:
             await asyncio.sleep(20)
             try:
                 # Update gauges
-                if self.firehose is not None:
-                    firehose_cursor.set(float(self.firehose.cursor))
+                cursor_value = (
+                    float(self.firehose.cursor)
+                    if self.firehose is not None and self.firehose.cursor is not None
+                    else 0.0
+                )
+                firehose_cursor.set(cursor_value)
                 ops_queue_size.set(self.ops_queue.qsize())
 
                 # Compute elapsed time since last stats and update per-second rates here
@@ -197,25 +226,39 @@ class Service:
 
                 mps_rate = round(self.last_matched_count / elapsed, 2)
                 eps_rate = round(self.last_events_count / elapsed, 2)
+                filtered_rate = round(self.last_filtered_count / elapsed, 2)
+                dropped_batch_rate = round(self.last_queue_dropped_batches / elapsed, 2)
+
+                if self.last_created_posts > 0:
+                    pass_ratio = self.last_matched_count / self.last_created_posts
+                else:
+                    pass_ratio = 0.0
 
                 messages_per_second.set(mps_rate)
                 events_per_second.set(eps_rate)
+                filter_pass_rate.set(pass_ratio)
 
                 # Reset counters after publishing rates
                 self.last_matched_count = 0
                 self.last_events_count = 0
+                self.last_filtered_count = 0
+                self.last_created_posts = 0
+                self.last_queue_dropped_batches = 0
                 self._last_stats_time = now
 
                 # Log stats with formatted output
                 stats_msg = (
-                    "\n" + "="*30 +
-                    "\n  Ingest Statistics" +
-                    "\n" + "="*30 +
-                    f"\n  Cursor:              {self.firehose.cursor if self.firehose is not None else 'N/A'}" +
-                    f"\n  Queue Size:          {self.ops_queue.qsize()}" +
-                    f"\n  Matched/sec:         {mps_rate}" +
-                    f"\n  Events/sec:          {eps_rate}" +
-                    "\n" + "="*30
+                    "\n" + "=" * 30
+                    + "\n  Ingest Statistics"
+                    + "\n" + "=" * 30
+                    + f"\n  Cursor:              {self.firehose.cursor if self.firehose is not None else 'N/A'}"
+                    + f"\n  Queue Size:          {self.ops_queue.qsize()}"
+                    + f"\n  Matched/sec:         {mps_rate}"
+                    + f"\n  Filtered/sec:        {filtered_rate}"
+                    + f"\n  Events/sec:          {eps_rate}"
+                    + f"\n  Pass ratio:          {round(pass_ratio * 100, 2)}%"
+                    + f"\n  Dropped batches/sec: {dropped_batch_rate}"
+                    + "\n" + "=" * 30
                 )
                 log.info(stats_msg)
             except Exception as e:

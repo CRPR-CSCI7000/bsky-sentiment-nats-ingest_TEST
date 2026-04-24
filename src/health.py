@@ -1,7 +1,7 @@
 from fastapi import FastAPI, Response
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 
-from .metrics import nats_connected
+from .metrics import firehose_cursor, nats_connected, ops_queue_size
 
 
 def create_health_api() -> FastAPI:
@@ -9,12 +9,19 @@ def create_health_api() -> FastAPI:
 
     @app.get("/health")
     async def health():
-        # Basic health check
         return {"status": "ok"}
+
+    @app.get("/health/detailed")
+    async def health_detailed():
+        return {
+            "status": "ok",
+            "nats_connected": nats_connected._value.get() == 1,
+            "queue_size": int(ops_queue_size._value.get()),
+            "cursor": int(firehose_cursor._value.get()),
+        }
 
     @app.get("/ready")
     async def ready():
-        # Consider NATS connection as readiness condition
         return {"ready": nats_connected._value.get() == 1}
 
     @app.get("/metrics")
