@@ -6,6 +6,17 @@ operations_total = Counter(
     "Total operations processed",
 )
 
+posts_accepted_total = Counter(
+    "nats_firehose_posts_accepted_total",
+    "Posts accepted by quality gates",
+)
+
+posts_filtered_total = Counter(
+    "nats_firehose_posts_filtered_total",
+    "Posts rejected by quality gates",
+    ["reason"],
+)
+
 posts_published_total = Counter(
     "nats_firehose_posts_published_total",
     "Posts successfully published",
